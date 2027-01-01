@@ -83,14 +83,17 @@ type VoiceStateUpdateParams struct {
 }
 
 type GatewayConfig struct {
-	Token      string
-	GatewayURL string
-	Intents    int
-	Shard      *[2]int
-	Properties map[string]string
-	OnDispatch func(eventName string, data json.RawMessage)
-	OnPayload  func(payload GatewayPayload)
-	OnError    func(err error)
+	Token                   string
+	GatewayURL              string
+	Intents                 int
+	Shard                   *[2]int
+	Properties              map[string]string
+	ReconnectInitialBackoff time.Duration
+	ReconnectMaxBackoff     time.Duration
+	MaxReconnectAttempts    int
+	OnDispatch              func(eventName string, data json.RawMessage)
+	OnPayload               func(payload GatewayPayload)
+	OnError                 func(err error)
 }
 
 type GatewayClient struct {
@@ -105,6 +108,7 @@ type GatewayClient struct {
 	heartbeatAcks    atomic.Int64
 	seq              atomic.Int64
 	hasSeq           atomic.Bool
+	closed           atomic.Bool
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -131,6 +135,21 @@ func (g *GatewayClient) SessionID() string {
 	return g.sessionID
 }
 
+func (g *GatewayClient) ResumeGatewayURL() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.resumeGatewayURL
+}
+
+func (g *GatewayClient) ClearSession() {
+	g.mu.Lock()
+	g.sessionID = ""
+	g.resumeGatewayURL = ""
+	g.mu.Unlock()
+	g.seq.Store(0)
+	g.hasSeq.Store(false)
+}
+
 func (g *GatewayClient) SetSessionState(sessionID string, seq int64) {
 	g.mu.Lock()
 	g.sessionID = sessionID
@@ -149,8 +168,20 @@ func (g *GatewayClient) HeartbeatAcks() int64 {
 	return g.heartbeatAcks.Load()
 }
 
+func (g *GatewayClient) dialURL() string {
+	g.mu.RLock()
+	sid := g.sessionID
+	rurl := g.resumeGatewayURL
+	g.mu.RUnlock()
+	if sid != "" && g.hasSeq.Load() && rurl != "" {
+		return ensureGatewayQuery(rurl)
+	}
+	return ensureGatewayQuery(g.cfg.GatewayURL)
+}
+
 func (g *GatewayClient) Connect(ctx context.Context) error {
-	targetURL := ensureGatewayQuery(g.cfg.GatewayURL)
+	g.closed.Store(false)
+	targetURL := g.dialURL()
 
 	headers := http.Header{}
 	headers.Set("User-Agent", UserAgent)
@@ -175,13 +206,153 @@ func (g *GatewayClient) Connect(ctx context.Context) error {
 	return nil
 }
 
-func (g *GatewayClient) Close() error {
+func (g *GatewayClient) disconnectCurrent() {
 	g.mu.Lock()
 	cancel := g.cancel
 	conn := g.conn
 	done := g.done
 	g.conn = nil
 	g.cancel = nil
+	g.done = nil
+	g.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		_ = conn.WriteClose(1000, "normal closure")
+		_ = conn.Close()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (g *GatewayClient) reconnectBackoffs() (time.Duration, time.Duration) {
+	initial := g.cfg.ReconnectInitialBackoff
+	if initial <= 0 {
+		initial = 500 * time.Millisecond
+	}
+	maxBackoff := g.cfg.ReconnectMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 30 * time.Second
+	}
+	if maxBackoff < initial {
+		maxBackoff = initial
+	}
+	return initial, maxBackoff
+}
+
+// Reconnect closes any active connection and re-dials using bounded exponential backoff.
+func (g *GatewayClient) Reconnect(ctx context.Context) error {
+	g.disconnectCurrent()
+	g.closed.Store(false)
+
+	backoff, maxBackoff := g.reconnectBackoffs()
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if g.closed.Load() {
+			return nil
+		}
+		if err := g.Connect(ctx); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			if g.cfg.OnError != nil {
+				g.cfg.OnError(err)
+			}
+		}
+		if g.cfg.MaxReconnectAttempts > 0 && attempt >= g.cfg.MaxReconnectAttempts {
+			return fmt.Errorf("gateway reconnect failed after %d attempts: %w", attempt, lastErr)
+		}
+		if err := defaultSleep(ctx, backoff); err != nil {
+			return err
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+// Run connects to the gateway and automatically reconnects with bounded exponential
+// backoff until ctx is canceled, Close is called, or MaxReconnectAttempts is exhausted.
+func (g *GatewayClient) Run(ctx context.Context) error {
+	g.closed.Store(false)
+	initialBackoff, maxBackoff := g.reconnectBackoffs()
+	backoff := initialBackoff
+	attempts := 0
+
+	for {
+		if ctx.Err() != nil {
+			g.disconnectCurrent()
+			return ctx.Err()
+		}
+		if g.closed.Load() {
+			return nil
+		}
+
+		if err := g.Connect(ctx); err != nil {
+			attempts++
+			if g.cfg.OnError != nil {
+				g.cfg.OnError(err)
+			}
+			if g.cfg.MaxReconnectAttempts > 0 && attempts >= g.cfg.MaxReconnectAttempts {
+				return fmt.Errorf("gateway connect failed after %d attempts: %w", attempts, err)
+			}
+			if sleepErr := defaultSleep(ctx, backoff); sleepErr != nil {
+				return sleepErr
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		attempts = 0
+		backoff = initialBackoff
+
+		g.mu.RLock()
+		done := g.done
+		g.mu.RUnlock()
+		if done == nil {
+			if g.closed.Load() {
+				return nil
+			}
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			g.disconnectCurrent()
+			return ctx.Err()
+		case <-done:
+			if g.closed.Load() {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if sleepErr := defaultSleep(ctx, initialBackoff); sleepErr != nil {
+				return sleepErr
+			}
+		}
+	}
+}
+
+func (g *GatewayClient) Close() error {
+	g.closed.Store(true)
+	g.mu.Lock()
+	cancel := g.cancel
+	conn := g.conn
+	done := g.done
+	g.conn = nil
+	g.cancel = nil
+	g.done = nil
 	g.mu.Unlock()
 
 	if cancel != nil {
@@ -421,6 +592,21 @@ func (g *GatewayClient) readLoop(ctx context.Context, conn *wsConn, done chan st
 			g.heartbeatAcked.Store(true)
 			g.lastAckUnixNano.Store(time.Now().UnixNano())
 			g.heartbeatAcks.Add(1)
+
+		case OpReconnect:
+			_ = conn.WriteClose(1000, "reconnecting")
+			_ = conn.Close()
+			return
+
+		case OpInvalidSession:
+			var resumable bool
+			_ = json.Unmarshal(payload.D, &resumable)
+			if !resumable {
+				g.ClearSession()
+			}
+			_ = conn.WriteClose(1000, "invalid session")
+			_ = conn.Close()
+			return
 
 		case OpDispatch:
 			if payload.T == "READY" {

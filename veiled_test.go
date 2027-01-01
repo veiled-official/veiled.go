@@ -673,3 +673,394 @@ func TestGatewayZlibStreamConformance(t *testing.T) {
 			sawIdentify, sawHeartbeat, sawGuildReq, sawVoiceUpdate, sawResume)
 	}
 }
+
+func TestGatewayReconnectAndResumeOnResumeURL(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		sawResumeOnURL bool
+		resumeSid      string
+		resumeSeq      int64
+	)
+
+	resumeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secKey := r.Header.Get("Sec-WebSocket-Key")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		accept := computeWSAccept(secKey)
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+
+		helloBytes, _ := json.Marshal(map[string]any{
+			"op": OpHello,
+			"d":  map[string]any{"heartbeat_interval": 1000},
+		})
+		_ = writeServerWSFrame(conn, wsOpText, helloBytes)
+
+		for {
+			op, payload, err := readClientWSFrame(rw.Reader)
+			if err != nil || op == wsOpClose {
+				return
+			}
+			var msg GatewayPayload
+			if err := json.Unmarshal(payload, &msg); err != nil {
+				continue
+			}
+			if msg.Op == OpResume {
+				var d struct {
+					SessionID string `json:"session_id"`
+					Seq       int64  `json:"seq"`
+				}
+				_ = json.Unmarshal(msg.D, &d)
+				mu.Lock()
+				sawResumeOnURL = true
+				resumeSid = d.SessionID
+				resumeSeq = d.Seq
+				mu.Unlock()
+				resumedBytes, _ := json.Marshal(map[string]any{
+					"op": OpDispatch,
+					"s":  2,
+					"t":  "RESUMED",
+					"d":  map[string]any{},
+				})
+				_ = writeServerWSFrame(conn, wsOpText, resumedBytes)
+			}
+		}
+	}))
+	defer resumeSrv.Close()
+
+	resumeWSURL := "ws" + strings.TrimPrefix(resumeSrv.URL, "http")
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secKey := r.Header.Get("Sec-WebSocket-Key")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		accept := computeWSAccept(secKey)
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+
+		helloBytes, _ := json.Marshal(map[string]any{
+			"op": OpHello,
+			"d":  map[string]any{"heartbeat_interval": 1000},
+		})
+		_ = writeServerWSFrame(conn, wsOpText, helloBytes)
+
+		for {
+			op, payload, err := readClientWSFrame(rw.Reader)
+			if err != nil || op == wsOpClose {
+				return
+			}
+			var msg GatewayPayload
+			if err := json.Unmarshal(payload, &msg); err != nil {
+				continue
+			}
+			if msg.Op == OpIdentify {
+				readyBytes, _ := json.Marshal(map[string]any{
+					"op": OpDispatch,
+					"s":  1,
+					"t":  "READY",
+					"d": map[string]any{
+						"v":                  10,
+						"session_id":         "sess-rec-001",
+						"resume_gateway_url": resumeWSURL,
+						"user":               map[string]any{"id": "1001", "username": "VeiledBot"},
+					},
+				})
+				_ = writeServerWSFrame(conn, wsOpText, readyBytes)
+
+				reconnectBytes, _ := json.Marshal(map[string]any{"op": OpReconnect})
+				_ = writeServerWSFrame(conn, wsOpText, reconnectBytes)
+				return
+			}
+		}
+	}))
+	defer primarySrv.Close()
+
+	primaryWSURL := "ws" + strings.TrimPrefix(primarySrv.URL, "http")
+	resumedCh := make(chan struct{}, 1)
+
+	gw := NewGatewayClient(GatewayConfig{
+		Token:                   "test-token",
+		GatewayURL:              primaryWSURL,
+		Intents:                 IntentGuilds,
+		ReconnectInitialBackoff: 10 * time.Millisecond,
+		ReconnectMaxBackoff:     50 * time.Millisecond,
+		OnDispatch: func(eventName string, data json.RawMessage) {
+			if eventName == "RESUMED" {
+				select {
+				case resumedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- gw.Run(ctx)
+	}()
+
+	select {
+	case <-resumedCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for RESUMED on resume_gateway_url after OpReconnect")
+	}
+
+	_ = gw.Close()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("Run returned unexpected error after Close: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawResumeOnURL || resumeSid != "sess-rec-001" || resumeSeq != 1 {
+		t.Fatalf("expected OpResume on resume_gateway_url with sess-rec-001 seq=1, got saw=%v sid=%q seq=%d",
+			sawResumeOnURL, resumeSid, resumeSeq)
+	}
+}
+
+func TestGatewayInvalidSessionClearsAndReidentifies(t *testing.T) {
+	var (
+		identifyCount atomic.Int32
+		resumeCount   atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secKey := r.Header.Get("Sec-WebSocket-Key")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		accept := computeWSAccept(secKey)
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+
+		helloBytes, _ := json.Marshal(map[string]any{
+			"op": OpHello,
+			"d":  map[string]any{"heartbeat_interval": 1000},
+		})
+		_ = writeServerWSFrame(conn, wsOpText, helloBytes)
+
+		for {
+			op, payload, err := readClientWSFrame(rw.Reader)
+			if err != nil || op == wsOpClose {
+				return
+			}
+			var msg GatewayPayload
+			if err := json.Unmarshal(payload, &msg); err != nil {
+				continue
+			}
+			switch msg.Op {
+			case OpResume:
+				resumeCount.Add(1)
+			case OpIdentify:
+				n := identifyCount.Add(1)
+				if n == 1 {
+					readyBytes, _ := json.Marshal(map[string]any{
+						"op": OpDispatch,
+						"s":  1,
+						"t":  "READY",
+						"d": map[string]any{
+							"v":                  10,
+							"session_id":         "sess-inv-001",
+							"resume_gateway_url": "ws://127.0.0.1:1/should-not-be-used",
+							"user":               map[string]any{"id": "1001", "username": "VeiledBot"},
+						},
+					})
+					_ = writeServerWSFrame(conn, wsOpText, readyBytes)
+
+					invBytes, _ := json.Marshal(map[string]any{
+						"op": OpInvalidSession,
+						"d":  false,
+					})
+					_ = writeServerWSFrame(conn, wsOpText, invBytes)
+					return
+				}
+				readyBytes, _ := json.Marshal(map[string]any{
+					"op": OpDispatch,
+					"s":  1,
+					"t":  "READY",
+					"d": map[string]any{
+						"v":          10,
+						"session_id": "sess-inv-002",
+						"user":       map[string]any{"id": "1001", "username": "VeiledBot"},
+					},
+				})
+				_ = writeServerWSFrame(conn, wsOpText, readyBytes)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	secondReadyCh := make(chan string, 1)
+
+	gw := NewGatewayClient(GatewayConfig{
+		Token:                   "test-token",
+		GatewayURL:              wsURL,
+		Intents:                 IntentGuilds,
+		ReconnectInitialBackoff: 10 * time.Millisecond,
+		ReconnectMaxBackoff:     50 * time.Millisecond,
+		OnDispatch: func(eventName string, data json.RawMessage) {
+			if eventName == "READY" {
+				var r ReadyEvent
+				if err := json.Unmarshal(data, &r); err == nil && r.SessionID == "sess-inv-002" {
+					select {
+					case secondReadyCh <- r.SessionID:
+					default:
+					}
+				}
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- gw.Run(ctx)
+	}()
+
+	select {
+	case sid := <-secondReadyCh:
+		if sid != "sess-inv-002" {
+			t.Fatalf("unexpected second READY session_id: %q", sid)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for fresh READY after OpInvalidSession(false)")
+	}
+
+	_ = gw.Close()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("Run returned unexpected error after Close: %v", err)
+	}
+
+	if identifyCount.Load() != 2 || resumeCount.Load() != 0 {
+		t.Fatalf("expected 2 OpIdentify and 0 OpResume, got identify=%d resume=%d",
+			identifyCount.Load(), resumeCount.Load())
+	}
+	if gw.SessionID() != "sess-inv-002" {
+		t.Fatalf("expected final session_id sess-inv-002, got %q", gw.SessionID())
+	}
+}
+
+func TestValidateSnowflake(t *testing.T) {
+	valid := []string{
+		"1",
+		"1001",
+		"175928847299117063",
+		"18446744073709551615", // max uint64
+	}
+	for _, id := range valid {
+		if err := ValidateSnowflake(id); err != nil {
+			t.Errorf("ValidateSnowflake(%q) unexpected error: %v", id, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"-1",
+		"abc",
+		"123abc",
+		"18446744073709551616", // uint64 overflow
+		"999999999999999999999",
+	}
+	for _, id := range invalid {
+		if err := ValidateSnowflake(id); err == nil {
+			t.Errorf("ValidateSnowflake(%q) expected error, got nil", id)
+		}
+	}
+}
+
+func TestRESTErrorNormalization(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v10/err/401", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":0,"message":"401: Unauthorized"}`))
+	})
+	mux.HandleFunc("/api/v10/err/403", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"code":50013,"message":"Missing Permissions"}`))
+	})
+	mux.HandleFunc("/api/v10/err/404", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":10003,"message":"Unknown Channel"}`))
+	})
+	mux.HandleFunc("/api/v10/err/500", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`internal server error`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewClient("test-token", WithAPIBase(srv.URL+"/api/v10"))
+	ctx := context.Background()
+
+	cases := []struct {
+		path       string
+		wantStatus int
+		wantCode   int
+		wantSubstr string
+	}{
+		{"/err/401", http.StatusUnauthorized, 0, "401: Unauthorized"},
+		{"/err/403", http.StatusForbidden, 50013, "Missing Permissions"},
+		{"/err/404", http.StatusNotFound, 10003, "Unknown Channel"},
+		{"/err/500", http.StatusInternalServerError, 0, "internal server error"},
+	}
+
+	for _, tc := range cases {
+		_, status, err := client.DoRaw(ctx, http.MethodGet, tc.path, nil)
+		if status != tc.wantStatus {
+			t.Errorf("GET %s status=%d want %d", tc.path, status, tc.wantStatus)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("GET %s expected *APIError, got %T (%v)", tc.path, err, err)
+		}
+		if apiErr.StatusCode != tc.wantStatus || apiErr.Code != tc.wantCode {
+			t.Errorf("GET %s apiErr={status:%d code:%d} want {status:%d code:%d}",
+				tc.path, apiErr.StatusCode, apiErr.Code, tc.wantStatus, tc.wantCode)
+		}
+		if !strings.Contains(apiErr.Error(), tc.wantSubstr) {
+			t.Errorf("GET %s Error()=%q missing %q", tc.path, apiErr.Error(), tc.wantSubstr)
+		}
+	}
+}
