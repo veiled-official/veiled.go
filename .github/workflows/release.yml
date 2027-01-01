@@ -13,6 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate release tag
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          if not re.fullmatch(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", os.environ["GITHUB_REF_NAME"]):
+              raise SystemExit("Release tag must use vMAJOR.MINOR.PATCH")
+          PY
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
@@ -22,9 +30,14 @@ jobs:
           go build ./...
           go test -v -race ./...
       - name: Package source archive
-        run: tar -czf "veiled-go-${GITHUB_REF_NAME}.tar.gz" --exclude=.git .
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="veiled-go-${GITHUB_REF_NAME}/" -o "dist/veiled-go-${GITHUB_REF_NAME}.tar.gz" HEAD
+          (cd dist && sha256sum veiled-go-*.tar.gz > SHA256SUMS.txt)
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: veiled-go-*.tar.gz
+          files: |
+            dist/veiled-go-*.tar.gz
+            dist/SHA256SUMS.txt
           generate_release_notes: true
